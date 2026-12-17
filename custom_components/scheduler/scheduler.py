@@ -1,12 +1,13 @@
 """Refresh calendar schedules and reconcile the states they currently require."""
 
 import asyncio
-from collections.abc import Collection, Iterator
+from collections import defaultdict
+from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import logging
-from typing import TYPE_CHECKING, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 from homeassistant.components.calendar import CalendarEvent
 from homeassistant.config_entries import ConfigEntry
@@ -26,8 +27,14 @@ from homeassistant.core import (
     callback,
     valid_entity_id,
 )
+from homeassistant.helpers import (
+    area_registry as ar,
+    device_registry as dr,
+    entity_registry as er,
+)
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -67,11 +74,26 @@ class CalendarStatus(TypedDict):
     error: str | None
 
 
+class TimelineChange(TypedDict):
+    calendar_id: str
+    entity_id: str
+    name: str
+    path: list[str]
+    at: str | None
+    state: Literal["on", "off"] | None
+    current_state: str | None
+    carried_in: bool
+    until: str | None
+    until_calendar_id: NotRequired[str]
+
+
 class SchedulerSnapshot(TypedDict):
     entry_id: str
     title: str
     actions: list[ScheduledAction]
     calendars: list[CalendarStatus]
+    timeline: list[TimelineChange]
+    date_range: tuple[str, str] | None
 
 
 @dataclass(frozen=True)
@@ -81,6 +103,7 @@ class Schedule():
     start: datetime
     end: datetime
     state: Literal["on", "off"]
+    source: CalendarEvent = field(compare=False, repr=False)
     priority: Literal[0, 1] = 1
 
     @property
@@ -114,6 +137,7 @@ def parse_event(event: CalendarEvent, calendar_id: str, end_control: timedelta) 
         start=start,
         end=end,
         state="off" if data.invert else "on",
+        source=event,
     )]
     if not data.oneshot and end_control > timedelta():
         schedules.append(Schedule(
@@ -122,6 +146,7 @@ def parse_event(event: CalendarEvent, calendar_id: str, end_control: timedelta) 
             start=end,
             end=(end + end_control),
             state="on" if data.invert else "off",
+            source=event,
             priority=0,
         ))
     return schedules
@@ -186,17 +211,19 @@ class Scheduler():
 
     def _active_schedules(self, now: datetime) -> tuple[dict[str, Schedule], datetime | None]:
         """Choose one active schedule per entity and the next boundary."""
-        desired: dict[str, Schedule] = {}
+        active: list[Schedule] = []
         next_change: datetime | None = None
-        unresolved: set[str] = set()
-        for schedule in self._schedules():
+        for schedule in self.schedules():
             for boundary in (schedule.start, schedule.end):
                 if now < boundary and (next_change is None or boundary < next_change):
                     next_change = boundary
-            if not schedule.start <= now < schedule.end:
-                continue
+            if schedule.start <= now < schedule.end:
+                active.append(schedule)
 
-            if (entity_id := self._resolve_target(schedule.target)) is None:
+        schedules_by_entity: dict[str, list[Schedule]] = defaultdict(list)
+        unresolved: set[str] = set()
+        for schedule, entity_id in self.resolve_schedules(active):
+            if entity_id is None:
                 target = schedule.target
                 unresolved.add(target)
                 if target not in self._unresolved:
@@ -204,18 +231,95 @@ class Scheduler():
                         "Could not resolve scheduled entity %s; will retry", target
                     )
                 continue
-            if entity_id not in desired or schedule.sort_key > desired[entity_id].sort_key:
-                desired[entity_id] = schedule
+            schedules_by_entity[entity_id].append(schedule)
         self._unresolved = unresolved
-        return desired, next_change
+        return {
+            entity_id: self._winner(schedules) for entity_id, schedules in schedules_by_entity.items()
+        }, next_change
 
-    def _schedules(self) -> Iterator[Schedule]:
-        """Expand the current calendar data; removed events have no schedules."""
-        for calendar in self._calendars.values():
-            for event in calendar.data:
-                yield from parse_event(event, calendar.entity_id, self._end_control)
+    def schedules(
+        self, sources: Iterable[tuple[str, list[CalendarEvent]]] | None = None,
+    ) -> Iterator[Schedule]:
+        """Apply the same title parsing to loaded and freshly read events."""
+        if sources is None:
+            sources = ((calendar.entity_id, calendar.data) for calendar in self._calendars.values())
+        for calendar_id, events in sources:
+            for event in events:
+                yield from parse_event(event, calendar_id, self._end_control)
 
-    def _resolve_target(self, target: str) -> str | None:
+    @property
+    def calendars(self) -> Collection[CalendarCoordinator["Scheduler"]]:
+        """Return the source calendar coordinators."""
+        return self._calendars.values()
+
+    def resolve_schedules(
+        self, schedules: Iterable[Schedule],
+    ) -> Iterator[tuple[Schedule, str | None]]:
+        """Resolve each target once per plan using the scheduler's matcher."""
+        targets: dict[str, str | None] = {}
+        for schedule in schedules:
+            if schedule.target not in targets:
+                targets[schedule.target] = self.resolve_target(schedule.target)
+            yield schedule, targets[schedule.target]
+
+    @staticmethod
+    def _winner(schedules: Iterable[Schedule]) -> Schedule:
+        return max(schedules, key=lambda schedule: schedule.sort_key)
+
+    def _winning_changes(
+        self, start: datetime, schedules: list[Schedule], end: datetime | None,
+    ) -> Iterator[tuple[datetime, Schedule | None, Schedule | None]]:
+        """Apply enforcement's winner selection to each boundary in the range."""
+        boundaries: dict[datetime, list[tuple[int, bool]]] = defaultdict(list)
+        boundaries[start] = []
+        active: dict[int, Schedule] = {}
+        for index, schedule in enumerate(schedules):
+            if schedule.start < start:
+                active[index] = schedule
+            else:
+                boundaries[schedule.start].append((index, True))
+            boundaries[schedule.end].append((index, False))
+
+        winner = self._winner(active.values()) if active else None
+        for at in sorted(boundaries):
+            if end is not None and at >= end:
+                break
+            previous = winner
+            # Apply simultaneous changes together, inserting starts in calendar order.
+            for index, starting in boundaries[at]:
+                if starting:
+                    active[index] = schedules[index]
+                else:
+                    del active[index]
+            winner = self._winner(active.values()) if active else None
+            if at == start or winner is not previous:
+                yield at, previous, winner
+
+    def effective_windows(
+        self, schedules: Iterable[Schedule], start: datetime, end: datetime | None = None,
+    ) -> Iterator[tuple[str, Schedule, datetime, datetime]]:
+        """Yield winning source windows intersecting the requested range."""
+        schedules_by_entity: dict[str, list[Schedule]] = defaultdict(list)
+        for schedule, entity_id in self.resolve_schedules(
+            schedule for schedule in schedules
+            if end is None or (schedule.end > start and schedule.start < end)
+        ):
+            if entity_id is not None:
+                schedules_by_entity[entity_id].append(schedule)
+
+        for entity_id, windows in schedules_by_entity.items():
+            # Keep the start of an active window in the loaded-data view.
+            opened_at = start if end is not None else min(window.start for window in windows)
+            winner: Schedule | None = None
+            for at, _, following in self._winning_changes(opened_at, windows, end):
+                if winner is not None and at > start:
+                    yield entity_id, winner, opened_at, at
+                opened_at = at
+                winner = following
+            if winner is not None and end is not None:
+                yield entity_id, winner, opened_at, end
+
+    def resolve_target(self, target: str) -> str | None:
         target = target.strip().lower()
         if valid_entity_id(target):
             return target
@@ -227,16 +331,69 @@ class Scheduler():
         """Describe the same schedules and priorities used by enforcement."""
         now = dt_util.utcnow()
         desired, _ = self._active_schedules(now)
+        return self._snapshot(now, self.schedules(), [{
+            "entity_id": calendar.entity_id,
+            "available": calendar.calendar is not None,
+            "error": str(calendar.last_exception) if not calendar.last_update_success else None,
+        } for calendar in self._calendars.values()], desired=desired)
+
+    async def async_get_preview(
+        self, start: datetime, end: datetime, can_read: Callable[[str], bool]
+    ) -> SchedulerSnapshot:
+        """Project the requested date range from fresh, readable calendar data."""
+        results = await self.async_read_calendars(start, end, can_read)
+        return self._snapshot(
+            start,
+            self.schedules((status["entity_id"], events) for status, events in results),
+            [status for status, _ in results],
+            end=end,
+        )
+
+    async def async_read_calendars(
+        self, start: datetime, end: datetime, can_read: Callable[[str], bool] | None = None,
+    ) -> list[tuple[CalendarStatus, list[CalendarEvent]]]:
+        """Read a range without changing the events loaded for enforcement."""
+        async def read(coordinator: CalendarCoordinator["Scheduler"]) -> tuple[CalendarStatus, list[CalendarEvent]]:
+            status: CalendarStatus = {"entity_id": coordinator.entity_id, "available": False, "error": None}
+            if (calendar := coordinator.calendar) is None:
+                return status, []
+            status["available"] = True
+            try:
+                return status, await coordinator.async_read_events(calendar, start, end)
+            except UpdateFailed as err:
+                status["error"] = str(err)
+                return status, []
+
+        return await asyncio.gather(*(
+            read(coordinator) for coordinator in self._calendars.values()
+            if can_read is None or can_read(coordinator.entity_id)
+        ))
+
+    def _snapshot(
+        self,
+        start: datetime,
+        schedules: Iterable[Schedule],
+        calendars: list[CalendarStatus],
+        *,
+        desired: dict[str, Schedule] | None = None,
+        end: datetime | None = None,
+    ) -> SchedulerSnapshot:
         actions: list[ScheduledAction] = []
-        for schedule in self._schedules():
-            if schedule.end <= now:
+        schedules_by_entity: dict[str, list[Schedule]] = defaultdict(list)
+        for schedule, entity_id in self.resolve_schedules(
+            schedule for schedule in schedules
+            if schedule.end >= start and (end is None or schedule.start < end)
+            and (desired is None or schedule.end > start)
+        ):
+            if entity_id is not None:
+                schedules_by_entity[entity_id].append(schedule)
+            elif schedule.end == start:
                 continue
-            entity_id = self._resolve_target(schedule.target)
             state = self.hass.states.get(entity_id) if entity_id is not None else None
             status: ActionStatus
             if entity_id is None:
                 status = "unresolved"
-            elif now < schedule.start:
+            elif desired is None or start < schedule.start:
                 status = "upcoming"
             elif desired.get(entity_id) != schedule:
                 status = "overridden"
@@ -261,12 +418,61 @@ class Scheduler():
             "entry_id": self.config_entry.entry_id,
             "title": self.config_entry.title,
             "actions": actions,
-            "calendars": [{
-                "entity_id": calendar.entity_id,
-                "available": calendar.calendar is not None,
-                "error": str(calendar.last_exception) if not calendar.last_update_success else None,
-            } for calendar in self._calendars.values()],
+            "timeline": self._timeline(start, schedules_by_entity, end),
+            "date_range": (start.isoformat(), end.isoformat()) if end is not None else None,
+            "calendars": calendars,
         }
+
+    def _timeline(
+        self, start: datetime, schedules_by_entity: dict[str, list[Schedule]],
+        end: datetime | None = None,
+    ) -> list[TimelineChange]:
+        """Project changes in the winning state at each schedule boundary."""
+        areas = ar.async_get(self.hass)
+        devices = dr.async_get(self.hass)
+        entities = er.async_get(self.hass)
+        timeline: list[TimelineChange] = []
+        for entity_id, schedules in schedules_by_entity.items():
+            entity = entities.async_get(entity_id)
+            device = devices.async_get(entity.device_id) if entity and entity.device_id else None
+            area_id = entity.area_id if entity else None
+            if area_id is None and device is not None:
+                area_id = dr.async_get_effective_area_id(self.hass, device)
+            area = areas.async_get_area(area_id) if area_id else None
+            path = [area.name] if area else []
+            if device and (device_name := device.name_by_user or device.name):
+                path.append(device_name)
+            state = self.hass.states.get(entity_id)
+            name = friendly_name(state) if state is not None else entity_id
+
+            previous_change: TimelineChange | None = None
+            for at, previous, winner in self._winning_changes(start, schedules, end):
+                desired_state = winner.state if winner else None
+                same_state = desired_state == (previous.state if previous else None)
+                if same_state and (at != start or winner is None):
+                    continue
+                source = winner or previous
+                if source is not None:
+                    is_now = end is None and at == start
+                    if previous_change is not None and previous_change["state"] is not None:
+                        previous_change["until"] = at.isoformat()
+                        previous_change["until_calendar_id"] = source.calendar_id
+                    previous_change = {
+                        "calendar_id": source.calendar_id,
+                        "entity_id": entity_id,
+                        "name": name,
+                        "path": path,
+                        "at": None if is_now else at.isoformat(),
+                        "state": desired_state,
+                        "current_state": state.state if is_now and state is not None else None,
+                        "carried_in": at == start and same_state and not is_now,
+                        "until": None,
+                    }
+                    timeline.append(previous_change)
+            if end is not None and previous_change is not None and previous_change["state"] is not None:
+                previous_change["until"] = end.isoformat()
+        timeline.sort(key=lambda change: (change["at"] or "", change["name"], change["entity_id"]))
+        return timeline
 
     async def _async_run(self) -> None:
         attempts: dict[str, _RetryAttempt] = {}

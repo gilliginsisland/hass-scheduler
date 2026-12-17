@@ -1,7 +1,7 @@
 """Poll one ready calendar independently of the other calendars."""
 
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 import logging
 from typing import TYPE_CHECKING, override
 
@@ -50,6 +50,7 @@ class CalendarCoordinator[T](DataUpdateCoordinator[list[CalendarEvent]]):
         state = self.hass.states.get(self.entity_id)
         if (
             calendar is None or not calendar.available
+            or (calendar.registry_entry is not None and calendar.registry_entry.platform == DOMAIN)
             or state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
         ):
             return None
@@ -69,15 +70,20 @@ class CalendarCoordinator[T](DataUpdateCoordinator[list[CalendarEvent]]):
         if (calendar := self.calendar) is None:
             return self.data
         now = dt_util.utcnow()
-        end_control = timedelta(seconds=self.options["end_control"])
         preload = timedelta(seconds=self.options["preload"])
+        # A successful read replaces all events, including with [].
+        return await self.async_read_events(calendar, now, now + preload)
+
+    async def async_read_events(
+        self, calendar: CalendarEntity, start: datetime, end: datetime
+    ) -> list[CalendarEvent]:
+        """Read calendar events without changing the coordinator's data."""
+        # Include a source event whose end control finishes at the range start.
+        read_start = start - timedelta(seconds=self.options["end_control"] + 1)
         try:
             async with asyncio.timeout(CALENDAR_TIMEOUT):
-                # A successful read replaces all events, including with [].
                 return await calendar.async_get_events(
-                    self.hass,
-                    dt_util.as_local(now - end_control),
-                    dt_util.as_local(now + preload),
+                    self.hass, dt_util.as_local(read_start), dt_util.as_local(end),
                 )
         except Exception as err:
             raise UpdateFailed(f'Could not read calendar: {err}') from err

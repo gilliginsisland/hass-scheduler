@@ -1,9 +1,12 @@
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 
+from aiohttp import web
 from homeassistant.components import frontend, websocket_api
-from homeassistant.components.http import StaticPathConfig
-from homeassistant.core import HomeAssistant
+from homeassistant.components.http import HomeAssistantView
+from homeassistant.const import Platform
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -24,17 +27,43 @@ from .const import (
     DEFAULT_RETRY_INTERVAL,
 )
 from .scheduler import Scheduler
-from .websocket import ws_get_tasks, ws_subscribe_tasks
+from .websocket import ws_get_tasks, ws_preview_tasks, ws_subscribe_tasks
+
+
+class SchedulerCardView(HomeAssistantView):
+    """Serve the same card bytes for the lifetime of their content-hashed URL."""
+
+    name = "scheduler:card"
+    requires_auth = False
+    extra_urls = [CARD_URL]
+
+    def __init__(self, content: bytes) -> None:
+        self._content = content
+        self.url = f'{CARD_URL.removesuffix(".js")}.{sha256(content).hexdigest()}.js'
+
+    @callback
+    def get(self, request: web.Request) -> web.Response:
+        if request.path == CARD_URL:
+            raise web.HTTPFound(self.url, headers={"Cache-Control": "no-cache"})
+        return web.Response(
+            body=self._content,
+            content_type="text/javascript",
+            charset="utf-8",
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
+
+    head = get
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register the read-only API and dashboard card once per integration."""
     websocket_api.async_register_command(hass, ws_get_tasks)
+    websocket_api.async_register_command(hass, ws_preview_tasks)
     websocket_api.async_register_command(hass, ws_subscribe_tasks)
-    await hass.http.async_register_static_paths([
-        StaticPathConfig(CARD_URL, str(Path(__file__).parent / "scheduler-card.js"), False)
-    ])
-    frontend.add_extra_js_url(hass, CARD_URL)
+    card_path = Path(__file__).with_name("scheduler-card.js")
+    card = SchedulerCardView(await hass.async_add_executor_job(card_path.read_bytes))
+    hass.http.register_view(card)
+    frontend.add_extra_js_url(hass, card.url)
     return True
 
 
@@ -49,6 +78,7 @@ async def async_setup_entry(
     entry.async_on_unload(entry.async_on_state_change(
         partial(async_dispatcher_send, hass, SIGNAL_SCHEDULES_UPDATED)
     ))
+    await hass.config_entries.async_forward_entry_setups(entry, (Platform.CALENDAR,))
     scheduler.async_start()
 
 
@@ -75,10 +105,12 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry[Scheduler]
 async def async_unload_entry(
     hass: HomeAssistant,
     entry: ConfigEntry[Scheduler],
-) -> None:
+) -> bool:
     """Unload Calendar Scheduler and await its workers."""
-    scheduler = entry.runtime_data
-    await scheduler.async_stop()
+    if not await hass.config_entries.async_unload_platforms(entry, (Platform.CALENDAR,)):
+        return False
+    await entry.runtime_data.async_stop()
+    return True
 
 
 def _async_register_device(

@@ -1,7 +1,8 @@
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
 from typing import (
 	NamedTuple,
 )
+from unicodedata import normalize
 
 import probatio
 
@@ -16,6 +17,13 @@ from homeassistant.core import (
 )
 
 _NAME_SCHEMA = probatio.All(str, str.strip)
+_NAME_TRANSLATION = str.maketrans({
+	**dict.fromkeys("‘’‚‛ʼ", "'"),
+	**dict.fromkeys("“”„‟", '"'),
+	**dict.fromkeys("‐‑‒–—―−", "-"),
+	# The full-width equivalents of ASCII letters, digits, and punctuation.
+	**{codepoint: codepoint - 0xFEE0 for codepoint in range(0xFF01, 0xFF5F)},
+})
 
 
 class ParsedEventSummary(NamedTuple):
@@ -32,28 +40,45 @@ def friendly_name(state: State) -> str:
 
 
 def entity_state(hass: HomeAssistant, entity_id_or_name: str) -> State | None:
-	"""Find an entity by id or name"""
+	"""Find an entity by ID or name, allowing unambiguous typographic variants."""
 	entity_id_or_name = entity_id_or_name.strip().lower()
 
 	if (state := hass.states.get(entity_id_or_name)) is not None:
 		return state
 
+	if (state := next(_matching_names(hass, entity_id_or_name, str.lower), None)) is not None:
+		return state
+
+	matches = {
+		state.entity_id: state
+		for state in _matching_names(hass, entity_id_or_name, _normalize_name, area_separator=" ")
+	}
+	return next(iter(matches.values())) if len(matches) == 1 else None
+
+
+def _normalize_name(name: str) -> str:
+	"""Fold typography without removing accents or mapping across writing systems."""
+	return " ".join(normalize("NFC", name).translate(_NAME_TRANSLATION).casefold().split())
+
+
+def _matching_names(
+	hass: HomeAssistant, title: str, name_key: Callable[[str], str], *, area_separator: str = ""
+) -> Iterator[State]:
+	title = name_key(title)
 	for state in hass.states.async_all():
-		if friendly_name(state).lower() == entity_id_or_name:
-			return state
+		if name_key(friendly_name(state)) == title:
+			yield state
 
 	area_reg = ar.async_get(hass)
 	for area in area_reg.areas.values():
-		area_name = area.name.strip().lower()
-		if not entity_id_or_name.startswith(area_name):
+		prefix = name_key(area.name.strip()) + area_separator
+		if not title.startswith(prefix):
 			continue
 
-		suffix = entity_id_or_name[len(area_name):].strip()
+		suffix = title[len(prefix):].strip()
 		for entity_id in area_entities(hass, area.id):
-			if (state := hass.states.get(entity_id)) and friendly_name(state).lower() == suffix:
-				return state
-
-	return None
+			if (state := hass.states.get(entity_id)) and name_key(friendly_name(state)) == suffix:
+				yield state
 
 
 def parse_event_summary(entity_id_or_name: str) -> ParsedEventSummary | None:
